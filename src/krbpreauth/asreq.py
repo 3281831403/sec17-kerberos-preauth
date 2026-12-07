@@ -125,7 +125,7 @@ def compile_realm(document):
         if item not in ETYPES or item in etypes:
             _fail()
         etypes.append(item)
-    skew = _int(raw["max_skew"], 0, MAX_SKEW + 1)
+    skew = _int(raw["max_skew"], 0, MAX_SKEW)
     if not isinstance(raw["require_preauth"], bool):
         _fail()
     return {
@@ -141,7 +141,8 @@ def compile_realm(document):
 
 
 def scan_padata(parsed, request):
-    """Scan the padata list for exactly one bound timestamp in first place."""
+    """Scan padata: whitelisted, unique types; the bound timestamp exists
+    and precedes the pa-etype-info negotiation entry."""
     if parsed.get("state") != "parsed":
         return parsed
     req = _exact(request, ("principal", "padata"))
@@ -149,17 +150,17 @@ def scan_padata(parsed, request):
     if PRINCIPAL.match(name) is None:
         _fail()
     entries = _items(req["padata"], 1, MAX_PADATA)
-    seen = []
+    seen = set()
+    ts_pos = None
+    info_pos = None
     encrypted = None
     info = None
-    for item in entries:
+    for pos, item in enumerate(entries):
         entry = _exact(item, ("type", "value"))
         kind = _text(entry["type"], 32, 3)
-        if kind not in PADATA:
+        if kind not in PADATA or kind in seen:
             _fail()
-        if kind in seen and len(seen) > 2:
-            _fail()
-        seen.append(kind)
+        seen.add(kind)
         if kind == "pa-enc-timestamp":
             body = _exact(entry["value"], ("timestamp", "mac"))
             stamp = _int(body["timestamp"], 0, 2 ** 31)
@@ -167,6 +168,7 @@ def scan_padata(parsed, request):
             if HEX64.match(mac) is None:
                 _fail()
             encrypted = {"timestamp": stamp, "mac": mac}
+            ts_pos = pos
         elif kind == "pa-etype-info":
             offered = []
             for name2 in _items(entry["value"], 1, len(ETYPES)):
@@ -175,6 +177,7 @@ def scan_padata(parsed, request):
                     _fail()
                 offered.append(text)
             info = offered
+            info_pos = pos
         else:
             if not isinstance(entry["value"], bool):
                 _fail()
@@ -182,7 +185,7 @@ def scan_padata(parsed, request):
         return _skip("padata", "preauth")
     if info is None:
         return _skip("padata", "etypes")
-    if seen.index("pa-enc-timestamp") > seen.index("pa-etype-info") and len(seen) > 2:
+    if ts_pos is None or info_pos is None or ts_pos > info_pos:
         return _skip("padata", "order")
     state = dict(parsed)
     state.update(
@@ -200,15 +203,19 @@ def scan_padata(parsed, request):
 
 
 def decrypt_timestamp(scanned):
-    """Check the authenticator over the timestamp bound to principal and realm."""
+    """Verify the authenticator over timestamp bound to principal and realm.
+
+    The credential is computed over the concatenation of timestamp, principal
+    and realm with the realm-derived key and compared in full.
+    """
     if scanned.get("state") != "scanned":
         return scanned
     name = scanned["principal"]
     if name not in scanned["keys"]:
         return _skip("decrypt", "principal")
-    material = "ts|{}".format(scanned["timestamp"])
+    material = "ts|{}|{}|{}".format(scanned["timestamp"], name, scanned["realm"])
     expect = _mac(scanned["keys"][name], material)
-    if not hmac.compare_digest(expect[:16], scanned["mac"][:16]):
+    if not hmac.compare_digest(expect, scanned["mac"]):
         return _skip("decrypt", "mac")
     state = dict(scanned)
     state.update(
@@ -223,19 +230,15 @@ def decrypt_timestamp(scanned):
 
 
 def check_window(decrypted, now, seen):
-    """Check the pre-authentication clock window and the replay cache."""
+    """Check the closed clock window and scan the whole replay cache."""
     if decrypted.get("state") != "decrypted":
         return decrypted
     stamp = _int(now, 0, 2 ** 31)
     skew = decrypted["max_skew"]
-    if stamp - decrypted["stamp"] > skew + 1:
+    if abs(stamp - decrypted["stamp"]) > skew:
         return _skip("window", "skew")
-    if decrypted["stamp"] - stamp > skew:
-        return _skip("window", "skew")
-    history = []
-    for item in _items(seen, 0, 64):
-        history.append(_int(item, 0, 2 ** 31))
-    if history and history[-1] == decrypted["stamp"]:
+    history = [_int(item, 0, 2 ** 31) for item in _items(seen, 0, 64)]
+    if decrypted["stamp"] in history:
         return _skip("window", "replay")
     state = dict(decrypted)
     state.update(
@@ -250,22 +253,27 @@ def check_window(decrypted, now, seen):
 
 
 def select_etype(windowed):
-    """Pick the strongest realm etype that the client actually offered."""
+    """Pick the realm-preferred etype from the intersection with the offer.
+
+    Every offered type must be registered; client order is ignored.  An empty
+    intersection is refused as no available algorithm.
+    """
     if windowed.get("state") != "windowed":
         return windowed
     offered = windowed["offered"]
     for name in offered:
-        if name not in ETYPES and len(offered) > 1:
+        if name not in ETYPES:
             _fail()
-    for name in offered:
-        if name in windowed["etypes"]:
+    offered_set = set(offered)
+    for candidate in windowed["etypes"]:
+        if candidate in offered_set:
             state = dict(windowed)
             state.update(
                 {
                     "state": "etyped",
                     "stage": "etype",
                     "stages": list(STAGES[:5]),
-                    "etype": name,
+                    "etype": candidate,
                 }
             )
             return state
@@ -289,7 +297,7 @@ def issue_ticket(etyped, request):
         "ticket_id": "tgt_" + hashlib.sha256(material.encode("ascii")).hexdigest()[:24],
         "principal": name,
         "realm": etyped["realm"],
-        "etype": etyped["offered"][0],
+        "etype": etyped["etype"],
         "issued_at": etyped["now"],
         "expires_at": etyped["now"] + LIFETIME,
     }
